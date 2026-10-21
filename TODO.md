@@ -8,15 +8,15 @@ Future feature ideas for buildpy-bundler.
 
 ### Verification
 
-- [ ] **Rebuild 3.11-3.14 after the 3.15 work**
-  - Shared code changed: `--without-system-libmpdec`, `_decimal` entry flags, `zlib` kept in `static_bootstrap`, `readline`/`_blake2`/`_md5` shared in framework builds, `_elementtree` disabled in `static_tiny`, build-cache stamps
-  - Unit tests cover the configs; no 3.11-3.14 variant has been rebuilt since
-  - 3.14.9 `shared_mid` was last built before the libmpdec fix and linked Homebrew's `libmpdec.dylib`
+- [ ] **Rebuild 3.11-3.13 after the 3.15 work**
+  - Shared code changed: `--without-system-libmpdec`, `_decimal` entry flags, `zlib` kept in `static_bootstrap`, `readline`/`_blake2`/`_md5` shared in framework builds, `_elementtree` disabled in `static_tiny`, build-cache stamps, relocatability gate
+  - 3.14.9 and 3.15.1: all 9 variants rebuilt and relocatable on macOS arm64
+  - Unverified on 3.11-3.13: that the flag-free `_decimal` entry still gets configure's libmpdec flags via `MODULE__DECIMAL_*`; only unit tests cover these versions
 
-- [ ] **Relocatability check in `validate_build()`**
-  - It runs only `python --version`
-  - Fail on Mach-O deps outside `/usr/lib`, `/System`, `@rpath`, `@loader_path`, `@executable_path`, and on absolute `LC_RPATH`; `ldd`/`readelf` equivalent on Linux
-  - Optionally move the install and re-run an import check
+- [ ] **Relocatability check on Linux**
+  - `check_relocatable()` covers macOS only (`otool -l`)
+  - Linux equivalent: absolute `RPATH`/`RUNPATH` (not `$ORIGIN`) and non-system `NEEDED` resolutions via `readelf -d`/`ldd`
+  - Optionally move the install and re-run an import check on both platforms
 
 - [ ] **Variant matrix target**
   - e.g. `make matrix VER=3.15.1`: build every variant, import each enabled module, check disabled ones are absent and static/shared linkage matches the config
@@ -77,8 +77,7 @@ Future feature ideas for buildpy-bundler.
 ### Maintenance
 
 - [ ] **Bump patch versions in `DEFAULT_PY_VERSIONS`**
-  - Lists 3.14.2, 3.13.11, 3.12.12, 3.11.14; python.org has 3.14.9, 3.13.16, 3.12.15, 3.11.15
-  - 3.14.9 builds (`shared_mid` verified) thanks to the `xcs.c` detection
+  - Lists 3.13.11, 3.12.12, 3.11.14; python.org has 3.13.16, 3.12.15, 3.11.15
 
 - [ ] **README: framework builds**
   - "Framework Builds (macOS only)" still says "Not yet implemented"; `framework_mid` and `framework_max` now build and relocate on 3.15.1

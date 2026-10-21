@@ -104,10 +104,10 @@ PYTHON = sys.executable
 PLATFORM = platform.system()
 ARCH = platform.machine()
 PY_VER_MINOR = sys.version_info.minor
-DEFAULT_PY_VERSION = "3.15.1"
+DEFAULT_PY_VERSION = "3.14.9"
 DEFAULT_PY_VERSIONS = {
     "3.15": "3.15.1",
-    "3.14": "3.14.2",
+    "3.14": "3.14.9",
     "3.13": "3.13.11",
     "3.12": "3.12.12",
     "3.11": "3.11.14",
@@ -873,7 +873,7 @@ class PythonConfig313(PythonConfig312):
 class PythonConfig314(PythonConfig313):
     """configuration class to build python 3.14"""
 
-    version = "3.14.0"
+    version = "3.14.9"
 
     def patch(self) -> None:
         """patch cfg attribute"""
@@ -3632,6 +3632,80 @@ class PythonBuilder(Builder):
                 exe = self.prefix / "bin" / self.name_ver
                 self.cmd(f"patchelf --set-rpath '$ORIGIN'/../lib {exe}")
 
+    MACHO_MAGICS = {
+        b"\xfe\xed\xfa\xce",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",  # universal
+    }
+    MACHO_LOAD_CMDS = {
+        "LC_LOAD_DYLIB",
+        "LC_LOAD_WEAK_DYLIB",
+        "LC_REEXPORT_DYLIB",
+        "LC_LAZY_LOAD_DYLIB",
+        "LC_LOAD_UPWARD_DYLIB",
+    }
+    # dylib references that resolve wherever the install is moved
+    RELOCATABLE_DYLIB_PREFIXES = (
+        "/usr/lib/",
+        "/System/",
+        "@rpath/",
+        "@loader_path/",
+        "@executable_path/",
+    )
+
+    def _macho_files(self, root: Path) -> list[Path]:
+        """Mach-O executables and libraries under root (symlinks excluded)"""
+        found = []
+        for path in sorted(root.rglob("*")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            if path.suffix not in (".so", ".dylib") and not os.access(path, os.X_OK):
+                continue
+            with path.open("rb") as f:
+                if f.read(4) in self.MACHO_MAGICS:
+                    found.append(path)
+        return found
+
+    def _non_relocatable_refs(self, path: Path) -> list[str]:
+        """absolute dylib references and rpaths of a Mach-O file (its own id excluded)"""
+        out = subprocess.check_output(["otool", "-l", str(path)], encoding="utf8")
+        refs = []
+        cmd = None
+        for line in out.splitlines():
+            key, _, rest = line.strip().partition(" ")
+            if key == "cmd":
+                cmd = rest
+            elif key in ("name", "path"):
+                value = rest.rsplit(" (offset", 1)[0]
+                if cmd in self.MACHO_LOAD_CMDS and not value.startswith(
+                    self.RELOCATABLE_DYLIB_PREFIXES
+                ):
+                    refs.append(value)
+                elif cmd == "LC_RPATH" and not value.startswith(
+                    ("@loader_path", "@executable_path")
+                ):
+                    refs.append(f"rpath {value}")
+        return refs
+
+    def check_relocatable(self) -> bool:
+        """Check that no Mach-O file under prefix references an absolute non-system path"""
+        files = self._macho_files(self.prefix)
+        ok = True
+        for path in files:
+            refs = self._non_relocatable_refs(path)
+            if refs:
+                ok = False
+                self.log.error(
+                    "not relocatable: %s -> %s",
+                    path.relative_to(self.prefix),
+                    ", ".join(refs),
+                )
+        if ok:
+            self.log.info("relocatable: %d Mach-O files checked", len(files))
+        return ok
+
     def validate_build(self) -> bool:
         """Validate built Python with smoke tests
 
@@ -3657,6 +3731,9 @@ class PythonBuilder(Builder):
         """override by subclass if needed"""
         if self.build_type in ["shared", "framework"]:
             self.make_relocatable()
+
+        if PLATFORM == "Darwin" and not self.check_relocatable():
+            raise ValidationError(f"build at {self.prefix} is not relocatable (see errors above)")
 
         # Validate the build
         if not self.validate_build():

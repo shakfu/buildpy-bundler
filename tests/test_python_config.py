@@ -1,11 +1,13 @@
 """Tests for version-specific PythonConfig classes"""
 
+import shutil
+import subprocess
 import sys
 from unittest.mock import patch
 
 import pytest
 
-from buildpy import BASE_CONFIG, Project, PythonBuilder, PythonConfig315
+from buildpy import BASE_CONFIG, Project, PythonBuilder, PythonConfig315, ValidationError
 
 VARIANTS = [
     "static_max",
@@ -200,3 +202,100 @@ def test_315_zlib_builtin_for_zipped_stdlib(variant):
     config = PythonConfig315(BASE_CONFIG, variant.split("_")[0])
     getattr(config, variant)()
     assert section_of(config, "zlib") != "disabled"
+
+
+OTOOL_L = """\
+Load command 3
+          cmd LC_ID_DYLIB
+      cmdsize 56
+         name /abs/build/libpython3.15.dylib (offset 24)
+Load command 4
+          cmd LC_LOAD_DYLIB
+         name /opt/homebrew/Cellar/mpdecimal/4.0.1/lib/libmpdec.4.dylib (offset 24)
+Load command 5
+          cmd LC_LOAD_DYLIB
+         name /usr/lib/libSystem.B.dylib (offset 24)
+Load command 6
+          cmd LC_LOAD_WEAK_DYLIB
+         name @executable_path/../lib/libpython3.15.dylib (offset 24)
+Load command 7
+          cmd LC_LOAD_DYLIB
+         name /Users/me/My Libs/libfoo.dylib (offset 24)
+Load command 8
+          cmd LC_RPATH
+         path /abs/build/lib (offset 12)
+Load command 9
+          cmd LC_RPATH
+         path @loader_path/../lib (offset 12)
+"""
+
+
+def test_non_relocatable_refs_parses_otool(tmp_path):
+    builder = PythonBuilder(version="3.15.1")
+    with patch("buildpy.subprocess.check_output", return_value=OTOOL_L):
+        refs = builder._non_relocatable_refs(tmp_path / "x")
+    assert refs == [
+        "/opt/homebrew/Cellar/mpdecimal/4.0.1/lib/libmpdec.4.dylib",
+        "/Users/me/My Libs/libfoo.dylib",
+        "rpath /abs/build/lib",
+    ]
+
+
+def test_post_process_stops_non_relocatable_build(tmp_path):
+    project = Project()
+    project.build = tmp_path / "build"
+    project.install = project.build / "install"
+    builder = PythonBuilder(version="3.15.1", project=project, config="shared_mid")
+    with (
+        patch("buildpy.PLATFORM", "Darwin"),
+        patch.object(builder, "make_relocatable"),
+        patch.object(builder, "check_relocatable", return_value=False),
+        patch.object(builder, "validate_build", return_value=True) as validate,
+    ):
+        with pytest.raises(ValidationError, match="not relocatable"):
+            builder.post_process()
+    validate.assert_not_called()
+    assert not builder._cache_stamp.exists()
+
+
+def test_post_process_allows_relocatable_build(tmp_path):
+    builder = PythonBuilder(version="3.15.1", config="shared_mid")
+    with (
+        patch("buildpy.PLATFORM", "Darwin"),
+        patch.object(builder, "make_relocatable"),
+        patch.object(builder, "check_relocatable", return_value=True),
+        # a failed smoke test still only warns
+        patch.object(builder, "validate_build", return_value=False),
+    ):
+        builder.post_process()
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or shutil.which("cc") is None,
+    reason="needs macOS and a C compiler",
+)
+def test_check_relocatable_on_real_binaries(tmp_path):
+    project = Project()
+    project.install = tmp_path / "install"
+    builder = PythonBuilder(version="3.15.1", project=project, config="shared_mid")
+    bindir = builder.prefix / "bin"
+    bindir.mkdir(parents=True)
+    src = tmp_path / "main.c"
+    src.write_text("int main(void) { return 0; }\n")
+    libsrc = tmp_path / "foo.c"
+    libsrc.write_text("int foo(void) { return 1; }\n")
+
+    # a dylib whose own id is absolute is fine: only references count
+    lib = builder.prefix / "lib" / "libfoo.dylib"
+    lib.parent.mkdir()
+    subprocess.check_call(["cc", "-dynamiclib", str(libsrc), "-o", str(lib)])
+    subprocess.check_call(["cc", str(src), "-o", str(bindir / "clean")])
+    assert builder.check_relocatable()
+
+    subprocess.check_call(["cc", str(src), str(lib), "-o", str(bindir / "abs_dep")])
+    assert not builder.check_relocatable()
+    (bindir / "abs_dep").unlink()
+
+    subprocess.check_call(["cc", str(src), "-Wl,-rpath,/opt/nowhere", "-o", str(bindir / "abs_rpath")])
+    assert builder._non_relocatable_refs(bindir / "abs_rpath") == ["rpath /opt/nowhere"]
+    assert not builder.check_relocatable()

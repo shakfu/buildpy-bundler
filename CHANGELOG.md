@@ -10,10 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Python 3.15 support via `PythonConfig315` (3.15.1). It adds `_math_integer`, which `math` imports at init, so the two always share a Setup.local section. It follows the upstream split of `_remote_debugging` into `Modules/_remote_debugging/`.
+- On macOS, a build now stops with `ValidationError` if any Mach-O file under the install prefix references an absolute non-system dylib or `LC_RPATH`; each offender is logged. Validation previously ran only `python --version`, so a `_decimal` linked to Homebrew's `libmpdec.dylib` passed. The failed build is not stamped as cached, so a rerun rebuilds it.
 
 ### Changed
 
-- Default Python version is now 3.15.1.
+- Default Python version is now 3.14.9 (was 3.13.11), as is the default 3.14 patch release (was 3.14.2).
 
 ### Fixed
 
