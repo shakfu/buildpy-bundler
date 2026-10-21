@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Python 3.15 support via `PythonConfig315` (3.15.1). It adds `_math_integer`, which `math` imports at init, so the two always share a Setup.local section. It follows the upstream split of `_remote_debugging` into `Modules/_remote_debugging/`.
+
+### Changed
+
+- Default Python version is now 3.15.1.
+
+### Fixed
+
+- `pyexpat` failed to compile on 3.14.9 and 3.15.x (`'random_dev_urandom.h' file not found`), then to link (`_xcslen` undefined). Their vendored expat 2.9.0 includes that header when `XML_DEV_URANDOM` is defined, and moves `xcslen()` into a new `expat/xcs.c`. The flag is dropped from `BASE_CONFIG` and `patch/shared.mid`, as in upstream `Setup.stdlib.in`; pyexpat seeds its hash salt from `_Py_HashSecret`. `xcs.c` is added whenever the source tree has it, because version configs cannot tell 3.14.2 from 3.14.9.
+- `PythonBuilder.configure()` appended to the class-level `config_options` and `remove_patterns`, so a second builder in the same process inherited the first one's `--enable-shared`, `--without-ensurepip` and the like. Each instance now copies both lists.
+- Framework builds failed to link `Python.framework/Versions/X.Y/Python` (undefined `rl_*`, `blake2b_*`, `Hacl_Hash_*`). CPython's framework dylib rule links `$(LIBS)` but not `$(MODLIBS)`, so static modules lose their link deps. `framework_max` now builds `readline`, `_blake2` and `_md5` shared.
+- Framework `make install` replaced every `bin/` entry with a symlink to itself, and wrote `IDLE.app` and `Python Launcher.app` to `/Applications/Python X.Y/`. With `--prefix` inside the framework, configure points `FRAMEWORKUNIXTOOLSPREFIX` at that same `bin/`. `FRAMEWORKUNIXTOOLSPREFIX` and `PYTHONAPPSDIR` are now redirected into the source tree.
+- A build counted as cached whenever `libpython` and the executable existed at the install prefix, whatever the config or patch version. Building `static_bootstrap` after `static_tiny`, or 3.15.1 after 3.15.0, silently kept the old install. A successful build now stamps its key (version, build type, config) under `build/.buildpy-cache/`; the stamp is removed when an install starts and must match.
+- On 3.14+, `static_bootstrap` failed to link (`_PyDateTime_InitTypes` undefined) and `shared_vanilla` failed to compile `_typesmodule.c` (requires `Py_BUILD_CORE`). Upstream `Setup.bootstrap.in` builds `_datetime`, `_opcode`, `_sysconfig`, `_types` and `_typing` into the core since 3.14; `PythonConfig314` now lists them under `core`.
+- `static_bootstrap` built but could not start ("can't decompress data; zlib not available"): it disabled `zlib`, which zipimport needs to read the deflated stdlib zip. `zlib` now stays built in.
+- `static_tiny` disabled `pyexpat` but kept `_elementtree`, which imports it at init.
+- `_decimal` linked Homebrew's `libmpdec.dylib` by absolute path, so builds were not relocatable, and static builds silently fell back to a shared `_decimal`. Since 3.13 configure prefers a system libmpdec, and the entry's explicit `-DCONFIG_64=1` suppressed `MODULE__DECIMAL_LDFLAGS`. Builds now pass `--without-system-libmpdec` and the entry carries no flags. The bundled copy is slated for removal in 3.16.
+- Dependency analysis listed the config's core modules as potentially unused. They are built in and cannot be removed.
+
 ## [0.1.2]
 
 ### Fixed

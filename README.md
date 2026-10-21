@@ -1,6 +1,6 @@
 # buildpy-bundler
 
-A lightweight, single-file Python build tool for compiling Python 3.11-3.14 from source with customizable configurations.
+A lightweight, single-file Python build tool for compiling Python 3.11-3.15 from source with customizable configurations.
 
 ## Features
 
@@ -65,7 +65,7 @@ options:
   -p, --precompile      precompile stdlib to bytecode
   -r, --reset           reset build
   -v, --version VERSION
-                        python version (default: 3.13.11)
+                        python version (default: 3.15.1)
   -w, --write           write configuration
   -j, --jobs JOBS       # of build jobs (default: 4)
   -s, --json            serialize config to json file
@@ -94,7 +94,7 @@ options:
 
 | Option | Description |
 |--------|-------------|
-| `-v, --version VERSION` | Python version to build (default: 3.13.11) |
+| `-v, --version VERSION` | Python version to build (default: 3.15.1) |
 | `-c, --config NAME` | Build configuration (default: shared_mid) |
 | `-t, --type TYPE` | Build type: static, shared, or framework |
 | `-j, --jobs N` | Number of parallel build jobs (default: 4) |

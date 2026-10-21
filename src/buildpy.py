@@ -18,6 +18,7 @@ Config
             PythonConfig312
                 PythonConfig313
                     PythonConfig314
+                        PythonConfig315
 
 ShellCmd
     Project
@@ -103,8 +104,9 @@ PYTHON = sys.executable
 PLATFORM = platform.system()
 ARCH = platform.machine()
 PY_VER_MINOR = sys.version_info.minor
-DEFAULT_PY_VERSION = "3.13.11"
+DEFAULT_PY_VERSION = "3.15.1"
 DEFAULT_PY_VERSIONS = {
+    "3.15": "3.15.1",
     "3.14": "3.14.2",
     "3.13": "3.13.11",
     "3.12": "3.12.12",
@@ -303,7 +305,8 @@ BASE_CONFIG = {
         "_curses_panel": ["-lpanel", "-lncurses", "_curses_panel.c"],
         "_datetime": ["_datetimemodule.c"],
         "_dbm": ["_dbmmodule.c", "-lgdbm_compat", "-DUSE_GDBM_COMPAT"],
-        "_decimal": ["_decimal/_decimal.c", "-DCONFIG_64=1"],
+        # no flags: makesetup then adds configure's libmpdec CFLAGS/LDFLAGS
+        "_decimal": ["_decimal/_decimal.c"],
         "_elementtree": ["_elementtree.c"],
         "_functools": [
             "-DPy_BUILD_CORE_BUILTIN",
@@ -419,7 +422,6 @@ BASE_CONFIG = {
             "-I$(srcdir)/Modules/expat",
             "-DHAVE_EXPAT_CONFIG_H",
             "-DUSE_PYEXPAT_CAPI",
-            "-DXML_DEV_URANDOM",
         ],
         "readline": ["readline.c", "-lreadline", "-ltermcap"],
         "resource": ["resource.c"],
@@ -664,6 +666,7 @@ class PythonConfig(Config):
             "_bz2",
             "_decimal",
             "_csv",
+            "_elementtree",  # imports pyexpat at init
             "_json",
             "_lzma",
             "_scproxy",
@@ -675,9 +678,11 @@ class PythonConfig(Config):
 
     def static_bootstrap(self) -> None:
         """static build variant bootstrap-size"""
+        # zipimport needs zlib to read the deflated stdlib zip
         for i in self.cfg["static"]:
-            self.cfg["disabled"].append(i)
-        self.cfg["static"] = self.cfg["core"].copy()
+            if i != "zlib":
+                self.cfg["disabled"].append(i)
+        self.cfg["static"] = self.cfg["core"].copy() + ["zlib"]
         self.cfg["core"] = []
 
     def shared_max(self) -> None:
@@ -738,10 +743,14 @@ class PythonConfig(Config):
     def framework_max(self) -> None:
         """framework build variant max-size"""
         self.shared_max()
+        # the framework dylib link omits $(MODLIBS), so modules with link deps must be shared
+        # (_blake2: -lb2 if libb2 found, HACL libs on 3.14+; _md5: HACL libs on 3.14+)
         self.move_static_to_shared(
+            "_blake2",
             "_bz2",
             "_lzma",
-            # "readline",
+            "_md5",
+            "readline",
             "_sqlite3",
             "_scproxy",
             "zlib",
@@ -914,6 +923,46 @@ class PythonConfig314(PythonConfig313):
         self.cfg["static"].remove("_sha2")
         self.cfg["static"].remove("_sha3")
         self.cfg["static"].remove("_hmac")
+
+        # upstream Setup.bootstrap.in builds these into the core since 3.14
+        for name in ["_datetime", "_opcode", "_sysconfig", "_types", "_typing"]:
+            self.cfg["static"].remove(name)
+            self.cfg["core"].append(name)
+
+
+class PythonConfig315(PythonConfig314):
+    """configuration class to build python 3.15"""
+
+    version = "3.15.1"
+
+    def patch(self) -> None:
+        """patch cfg attribute"""
+
+        super().patch()
+
+        # math imports _math_integer at init, so it must be built wherever math is
+        self.cfg["extensions"]["_math_integer"] = ["mathintegermodule.c"]
+        self.cfg["static"].append("_math_integer")
+
+        self.cfg["extensions"]["_remote_debugging"] = [
+            "_remote_debugging/module.c",
+            "_remote_debugging/gc_stats.c",
+            "_remote_debugging/object_reading.c",
+            "_remote_debugging/code_objects.c",
+            "_remote_debugging/frames.c",
+            "_remote_debugging/frame_cache.c",
+            "_remote_debugging/threads.c",
+            "_remote_debugging/asyncio.c",
+            "_remote_debugging/binary_io_writer.c",
+            "_remote_debugging/binary_io_reader.c",
+            "_remote_debugging/subprocess.c",
+            "_remote_debugging/interpreters.c",
+        ]
+
+        # bundled expat 2.9 moved xcslen() etc. into xcs.c
+        self.cfg["extensions"]["pyexpat"].insert(0, "expat/xcs.c")
+
+        self.cfg["disabled"].append("xxlimited_3_13")
 
 
 # ----------------------------------------------------------------------------
@@ -1713,6 +1762,8 @@ class PythonBuilder(Builder):
         # "--disable-ipv6",
         # "--disable-profiling",
         "--disable-test-modules",
+        # bundled libmpdec; the 3.13+ default links a system/Homebrew libmpdec.dylib
+        "--without-system-libmpdec",
         # "--enable-framework",
         # "--enable-framework=INSTALLDIR",
         # "--enable-optimizations",
@@ -1790,6 +1841,9 @@ class PythonBuilder(Builder):
         self.cfg_opts = cfg_opts or []
         self.jobs = jobs
         self.skip_ziplib = skip_ziplib
+        # configure() mutates these; copy so instances don't leak options into each other
+        self.config_options = self.config_options.copy()
+        self.remove_patterns = self.remove_patterns.copy()
 
         # Handle install_dir specification
         # Priority: explicit install_dir > is_package (for backwards compatibility) > default (install)
@@ -1809,6 +1863,7 @@ class PythonBuilder(Builder):
             "3.12": PythonConfig312,
             "3.13": PythonConfig313,
             "3.14": PythonConfig314,
+            "3.15": PythonConfig315,
         }[self.ver](BASE_CONFIG, self.build_type)
 
     @property
@@ -2084,7 +2139,7 @@ class PythonBuilder(Builder):
         print("\n" + "=" * 70 + "\n")
 
     # Comprehensive list of stdlib module names (top-level)
-    # This covers Python 3.11-3.14
+    # This covers Python 3.11-3.15
     STDLIB_MODULES: set[str] = {
         # Built-in modules (always available)
         "abc",
@@ -2307,6 +2362,7 @@ class PythonBuilder(Builder):
         "_locale",
         "_lsprof",
         "_lzma",
+        "_math_integer",
         "_md5",
         "_multibytecodec",
         "_multiprocessing",
@@ -2367,7 +2423,7 @@ class PythonBuilder(Builder):
         "collections": ["_collections"],
         "functools": ["_functools"],
         "itertools": ["itertools"],
-        "math": ["math", "cmath"],
+        "math": ["math", "cmath", "_math_integer"],
         "struct": ["_struct"],
         "array": ["array"],
         "select": ["select"],
@@ -2584,7 +2640,9 @@ class PythonBuilder(Builder):
         current_enabled = current_static | current_shared | set(config.cfg["core"])
 
         # Find modules that could potentially be disabled (excluding core)
-        potentially_unused = current_enabled - required_extensions - self.CORE_MODULES
+        potentially_unused = (
+            current_enabled - required_extensions - self.CORE_MODULES - set(config.cfg["core"])
+        )
 
         # Find modules that are needed but disabled
         needed_but_disabled = required_extensions & current_disabled
@@ -3391,6 +3449,11 @@ class PythonBuilder(Builder):
                 if cfg_opt not in self.config_options:
                     self.config_options.append(cfg_opt)
 
+        # expat >= 2.9 (e.g. 3.14.9) needs xcs.c; minor-version configs can't tell patch releases apart
+        pyexpat = config.cfg["extensions"]["pyexpat"]
+        if (self.src_dir / "Modules" / "expat" / "xcs.c").exists() and "expat/xcs.c" not in pyexpat:
+            pyexpat.insert(0, "expat/xcs.c")
+
         config.write(self.config, to=self.src_dir / "Modules" / "Setup.local")
         config_opts = " ".join(self.config_options)
         self.cmd(f"./configure --prefix={prefix} {config_opts}", cwd=self.src_dir)
@@ -3405,7 +3468,14 @@ class PythonBuilder(Builder):
         """install to prefix"""
         if self.prefix.exists():
             self.remove(self.prefix)
-        self.cmd("make install", cwd=self.src_dir)
+        self._cache_stamp.unlink(missing_ok=True)
+        cmd = ["make", "install"]
+        if self.build_type == "framework":
+            # unix-tools links default to our --prefix (so bin/* would link onto itself),
+            # and IDLE/Launcher apps to /Applications: divert both into the source tree
+            extras = self.src_dir / "framework-extras"
+            cmd += [f"FRAMEWORKUNIXTOOLSPREFIX={extras}", f"PYTHONAPPSDIR={extras}/Applications"]
+        self.cmd(cmd, cwd=self.src_dir)
 
     def clean(self) -> None:
         """clean installed build"""
@@ -3602,8 +3672,26 @@ class PythonBuilder(Builder):
         key_data = f"{self.version}:{self.build_type}:{self.config}"
         return hashlib.md5(key_data.encode()).hexdigest()[:8]
 
+    @property
+    def _cache_stamp(self) -> Path:
+        """file recording the cache key of the build installed at prefix"""
+        import hashlib
+
+        name = hashlib.md5(str(self.prefix).encode()).hexdigest()[:8]
+        return self.project.build / ".buildpy-cache" / name
+
+    def _write_cache_stamp(self) -> None:
+        """record the cache key of the completed build at prefix"""
+        self._cache_stamp.parent.mkdir(parents=True, exist_ok=True)
+        self._cache_stamp.write_text(self._get_build_cache_key())
+
     def _is_build_cached(self) -> bool:
         """Check if build artifacts are cached and valid"""
+        # artifacts alone don't identify the build: another config or patch version may share the prefix
+        stamp = self._cache_stamp
+        if not stamp.exists() or stamp.read_text() != self._get_build_cache_key():
+            return False
+
         # Check if primary artifacts exist
         if self.build_type == "static":
             if not self.staticlib.exists():
@@ -3661,6 +3749,7 @@ class PythonBuilder(Builder):
         if self.pkgs and not getattr(self, "_skip_pkg_install", False):
             self.install_pkgs()
         self.post_process()
+        self._write_cache_stamp()
 
 
 class PythonDebugBuilder(PythonBuilder):
@@ -3671,6 +3760,7 @@ class PythonDebugBuilder(PythonBuilder):
     config_options = [
         "--disable-test-modules",
         "--without-static-libpython",
+        "--without-system-libmpdec",
         "--with-pydebug",
         # "--with-trace-refs",
         # "--with-valgrind",
@@ -3872,6 +3962,7 @@ class WindowsPythonBuilder(PythonBuilder):
         """install to prefix"""
         if not self.binary_dir.exists():
             raise IOError("Build error")
+        self._cache_stamp.unlink(missing_ok=True)
         if self.prefix.exists():
             self.remove(self.prefix)
         self.copy(self.binary_dir, self.prefix)
@@ -3918,6 +4009,7 @@ class WindowsPythonBuilder(PythonBuilder):
         self.clean()
         self.ziplib()
         self.post_process()
+        self._write_cache_stamp()
 
 
 def main() -> None:
