@@ -557,6 +557,10 @@ class Config:
     def patch(self) -> None:
         """patch cfg attribute"""
 
+    def apply(self, method: str) -> None:
+        """apply a build variant to cfg"""
+        getattr(self, method)()
+
     def defs(self) -> list[str]:
         """make variable definitions to append to Setup.local after the variant is applied"""
         return []
@@ -607,7 +611,7 @@ class Config:
                     self.out.append(" ".join(line))
 
         self.log.info("write method '%s' to %s", method, to)
-        getattr(self, method)()
+        self.apply(method)
         self.out.extend(self.defs())
         for i in self.cfg["core"]:
             ext = self.cfg["extensions"][i]
@@ -623,7 +627,7 @@ class Config:
     def write_json(self, method: str, to: Pathlike) -> None:
         """Write configuration to JSON file"""
         self.log.info("write method '%s' to json: %s", method, to)
-        getattr(self, method)()
+        self.apply(method)
         with open(to, "w") as f:
             json.dump(self.cfg, f, indent=4)
 
@@ -633,8 +637,17 @@ class PythonConfig(Config):
 
     version: str
 
-    def __init__(self, cfg: dict[str, Any], build_type: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        build_type: Optional[str] = None,
+        with_hashlib: bool = False,
+        with_openssl: bool = False,
+    ) -> None:
         super().__init__(cfg)
+        self.build_type = build_type
+        self.with_hashlib = with_hashlib
+        self.with_openssl = with_openssl
         # Set default install_name_id for framework builds
         if build_type == "framework":
             self.install_name_id = f"@rpath/Python.framework/Versions/{self.ver}/Python"
@@ -644,12 +657,26 @@ class PythonConfig(Config):
         """short python version: 3.11"""
         return ".".join(self.version.split(".")[:2])
 
-    def static_max(self) -> None:
-        """static build variant max-size"""
+    def apply(self, method: str) -> None:
+        """apply a build variant to cfg, then add the OpenSSL modules requested"""
+        super().apply(method)
+        names = []
+        if self.with_hashlib or self.with_openssl:
+            names.append("_hashlib")
+        if self.with_openssl:
+            names.append("_ssl")
+        names = [n for n in names if n in self.cfg["disabled"]]
+        if not names:
+            return
+        # placed as the build type's _max variant places them
+        if self.build_type == "static":
+            self.enable_static(*names)
+            self.link_openssl_statically()
+        else:
+            self.enable_shared(*names)
 
-    def static_mid(self) -> None:
-        """static build variant mid-size"""
-        self.disable_static("_decimal")
+    def link_openssl_statically(self) -> None:
+        """on Linux, keep static OpenSSL symbols out of libpython's exports"""
         if PLATFORM == "Linux":
             self.cfg["extensions"]["_ssl"] = [
                 "_ssl.c",
@@ -665,6 +692,15 @@ class PythonConfig(Config):
                 "-l:libcrypto.a -Wl,--exclude-libs,libcrypto.a",
             ]
 
+    def static_max(self) -> None:
+        """static build variant max-size"""
+        self.link_openssl_statically()
+
+    def static_mid(self) -> None:
+        """static build variant mid-size"""
+        # mid and smaller are for embedding: no pip, so no _ssl/_hashlib
+        self.disable_static("_decimal", "_ssl", "_hashlib")
+
     def static_tiny(self) -> None:
         """static build variant tiny-size"""
         self.disable_static(
@@ -672,6 +708,7 @@ class PythonConfig(Config):
             "_decimal",
             "_csv",
             "_elementtree",  # imports pyexpat at init
+            "_hashlib",
             "_json",
             "_lzma",
             *(["_scproxy"] if PLATFORM == "Darwin" else []),
@@ -1845,8 +1882,11 @@ class PythonBuilder(Builder):
         install_dir: Optional[Pathlike] = None,
         skip_ziplib: bool = False,
         strip: Optional[bool] = None,
+        with_hashlib: bool = False,
+        with_openssl: bool = False,
     ):
-        super().__init__(version, project)
+        # a bare "3.14" resolves to its pinned patch release
+        super().__init__(DEFAULT_PY_VERSIONS.get(version, version), project)
         self.config = config
         self.precompile = precompile
         self.optimize = optimize
@@ -1856,6 +1896,8 @@ class PythonBuilder(Builder):
         self.jobs = jobs
         self.skip_ziplib = skip_ziplib
         self.strip = is_package if strip is None else strip
+        self.with_hashlib = with_hashlib
+        self.with_openssl = with_openssl
         # configure() mutates these; copy so instances don't leak options into each other
         self.config_options = self.config_options.copy()
         self.remove_patterns = self.remove_patterns.copy()
@@ -1879,7 +1921,9 @@ class PythonBuilder(Builder):
             "3.13": PythonConfig313,
             "3.14": PythonConfig314,
             "3.15": PythonConfig315,
-        }[self.ver](BASE_CONFIG, self.build_type)
+        }[self.ver](
+            BASE_CONFIG, self.build_type, self.with_hashlib, self.with_openssl
+        )
 
     @property
     def libname(self) -> str:
@@ -1904,7 +1948,7 @@ class PythonBuilder(Builder):
         """
         config = self.get_config()
         # Apply the configuration method to populate module lists
-        getattr(config, self.config)()
+        config.apply(self.config)
 
         # Build configure options that would be used
         config_options = self.config_options.copy()
@@ -1947,6 +1991,8 @@ class PythonBuilder(Builder):
         print(f"  Optimize build:    {self.optimize}")
         print(f"  Precompile stdlib: {self.precompile}")
         print(f"  Bytecode opt:      {self.optimize_bytecode}")
+        print(f"  With _hashlib:     {self.with_hashlib or self.with_openssl}")
+        print(f"  With OpenSSL:      {self.with_openssl}")
 
         print("\n[Configure Options]")
         for opt in sorted(config_options):
@@ -2648,7 +2694,7 @@ class PythonBuilder(Builder):
 
         # Compare with current config
         config = self.get_config()
-        getattr(config, self.config)()
+        config.apply(self.config)
 
         current_static = set(config.cfg["static"])
         current_shared = set(config.cfg["shared"])
@@ -2700,7 +2746,7 @@ class PythonBuilder(Builder):
 
         # Get config info for display
         config = self.get_config()
-        getattr(config, self.config)()
+        config.apply(self.config)
         current_static = set(config.cfg["static"])
         current_shared = set(config.cfg["shared"])
         current_enabled = current_static | current_shared | set(config.cfg["core"])
@@ -3782,7 +3828,8 @@ class PythonBuilder(Builder):
         import hashlib
 
         # Include version, build type, and config in cache key
-        key_data = f"{self.version}:{self.build_type}:{self.config}:{self.strip}"
+        key_data = f"{self.version}:{self.build_type}:{self.config}"
+        key_data += f":{self.strip}:{self.with_hashlib}:{self.with_openssl}"
         return hashlib.md5(key_data.encode()).hexdigest()[:8]
 
     @property
@@ -4173,6 +4220,10 @@ def main() -> None:
     opt("--install-dir", help="custom installation directory (overrides --package)", type=str, metavar="DIR")
     opt("--strip", action=argparse.BooleanOptionalAction, default=None,
         help="strip binaries (default: only for packaged builds)")
+    opt("--with-hashlib", action="store_true",
+        help="add _hashlib to variants that omit it, e.g. for pbkdf2_hmac")
+    opt("--with-openssl", action="store_true",
+        help="add _hashlib and _ssl to variants that omit them")
     # fmt: on
 
     args = parser.parse_args()
@@ -4224,6 +4275,8 @@ def main() -> None:
             install_dir=args.install_dir,
             skip_ziplib=args.skip_ziplib,
             strip=args.strip,
+            with_hashlib=args.with_hashlib,
+            with_openssl=args.with_openssl,
         )
         if args.dry_run:
             builder.dry_run()
@@ -4272,6 +4325,8 @@ def main() -> None:
         install_dir=args.install_dir,
         skip_ziplib=args.skip_ziplib,
         strip=args.strip,
+        with_hashlib=args.with_hashlib,
+        with_openssl=args.with_openssl,
     )
 
     # Handle --ziplib: compress stdlib of existing build

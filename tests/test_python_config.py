@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from buildpy import BASE_CONFIG, Project, PythonBuilder, PythonConfig315, ValidationError
+import buildpy
+from buildpy import BASE_CONFIG, DEFAULT_PY_VERSIONS, Project, PythonBuilder, PythonConfig315, ValidationError
 
 VARIANTS = [
     "static_max",
@@ -33,6 +34,81 @@ def section_of(config, name):
 def test_builder_selects_config_315():
     builder = PythonBuilder(version="3.15.1")
     assert isinstance(builder.get_config(), PythonConfig315)
+
+
+@pytest.mark.parametrize("platform", ["Darwin", "Linux"])
+@pytest.mark.parametrize("ver", DEFAULT_PY_VERSIONS)
+@pytest.mark.parametrize("variant", [v for v in VARIANTS if v != "shared_vanilla"])
+def test_only_max_variants_include_ssl(variant, ver, platform):
+    """mid and smaller variants target embedding, so they omit pip's _ssl/_hashlib"""
+    config = make_config(ver, variant, platform)
+    expected = variant.endswith("_max")
+    for name in ["_ssl", "_hashlib"]:
+        assert (section_of(config, name) != "disabled") is expected, name
+
+
+def make_config(ver, variant, platform, **flags):
+    cls = getattr(buildpy, "PythonConfig" + ver.replace(".", ""))
+    with patch("buildpy.PLATFORM", platform):
+        config = cls(BASE_CONFIG, variant.split("_")[0], **flags)
+        config.apply(variant)
+    return config
+
+
+FLAG_MODULES = [
+    ({"with_hashlib": True}, {"_hashlib"}),
+    ({"with_openssl": True}, {"_hashlib", "_ssl"}),
+    ({"with_hashlib": True, "with_openssl": True}, {"_hashlib", "_ssl"}),
+]
+
+
+@pytest.mark.parametrize("flags, added", FLAG_MODULES)
+@pytest.mark.parametrize("platform", ["Darwin", "Linux"])
+@pytest.mark.parametrize("ver", DEFAULT_PY_VERSIONS)
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_openssl_flags_add_modules(variant, ver, platform, flags, added):
+    plain = make_config(ver, variant, platform)
+    config = make_config(ver, variant, platform, **flags)
+    for name in ["_hashlib", "_ssl"]:
+        before = section_of(plain, name)
+        if name in added and before == "disabled":
+            # placed as the build type's _max variant places it
+            expected = "static" if variant.startswith("static") else "shared"
+        else:
+            expected = before
+        assert section_of(config, name) == expected, name
+
+
+@pytest.mark.parametrize("flags, added", FLAG_MODULES)
+@pytest.mark.parametrize("variant", ["static_mid", "static_tiny"])
+def test_openssl_flags_static_linux_hide_openssl_symbols(variant, flags, added):
+    config = make_config("3.14", variant, "Linux", **flags)
+    for name in added:
+        assert "-Wl,--exclude-libs,libcrypto.a" in " ".join(config.cfg["extensions"][name])
+
+
+@pytest.mark.parametrize("flags, added", FLAG_MODULES)
+def test_openssl_flags_reach_config_and_cache_key(flags, added):
+    plain = PythonBuilder(config="shared_mid")
+    builder = PythonBuilder(config="shared_mid", **flags)
+    config = builder.get_config()
+    assert all(getattr(config, k) == v for k, v in flags.items())
+    assert builder._get_build_cache_key() != plain._get_build_cache_key()
+
+
+def test_hashlib_and_openssl_cache_keys_differ():
+    hashlib_only = PythonBuilder(config="shared_mid", with_hashlib=True)
+    openssl = PythonBuilder(config="shared_mid", with_openssl=True)
+    assert hashlib_only._get_build_cache_key() != openssl._get_build_cache_key()
+
+
+@pytest.mark.parametrize("short, full", DEFAULT_PY_VERSIONS.items())
+def test_builder_resolves_short_version(short, full):
+    assert PythonBuilder(version=short).version == full
+
+
+def test_builder_keeps_full_version():
+    assert PythonBuilder(version="3.14.2").version == "3.14.2"
 
 
 @pytest.mark.parametrize("variant", VARIANTS)
