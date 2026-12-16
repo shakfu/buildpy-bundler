@@ -204,3 +204,17 @@ class TestSizeReportFormatting:
         full_output = '\n'.join(str(x) for x in output)
         # Should show largest file (libpython in our mock)
         assert "libpython" in full_output or "dylib" in full_output
+
+
+def test_size_report_skips_symlinks(builder, mock_build, capsys):
+    def total():
+        builder.size_report()
+        out = capsys.readouterr().out
+        return next(line for line in out.splitlines() if "TOTAL" in line), out
+
+    before, _ = total()
+    (mock_build / "lib" / "libpython3.13.so").symlink_to("libpython3.13.dylib")
+    (mock_build / "bin" / "python").symlink_to("python3")
+    after, out = total()
+    assert after == before
+    assert "libpython3.13.so " not in out

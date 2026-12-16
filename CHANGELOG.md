@@ -9,12 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Python 3.15 support via `PythonConfig315` (3.15.1). It adds `_math_integer`, which `math` imports at init, so the two always share a Setup.local section. It follows the upstream split of `_remote_debugging` into `Modules/_remote_debugging/`.
+- Python 3.15 support via `PythonConfig315` (3.15.3). It adds `_math_integer`, which `math` imports at init, so the two always share a Setup.local section. It follows the upstream split of `_remote_debugging` into `Modules/_remote_debugging/`.
 - On macOS, a build now stops with `ValidationError` if any Mach-O file under the install prefix references an absolute non-system dylib or `LC_RPATH`; each offender is logged. Validation previously ran only `python --version`, so a `_decimal` linked to Homebrew's `libmpdec.dylib` passed. The failed build is not stamped as cached, so a rerun rebuilds it.
+- Packaged builds (`-m`, `*-pkg` types) are stripped by default; `--strip`/`--no-strip` overrides. Shared libraries and executables lose all unneeded symbols; static archives lose debug info only, so they still link. A stripped 3.15 `libpython` drops from 46.2 to 8.9 MiB. The setting is part of the build cache key. Measurements: `docs/dev/261216-report.md`.
 
 ### Changed
 
-- Default Python version is now 3.14.9 (was 3.13.11), as is the default 3.14 patch release (was 3.14.2).
+- Default Python version is now 3.14.11 (was 3.13.11). Default patch releases are now 3.11.18, 3.12.16, 3.13.18, 3.14.11 and 3.15.3. The `PythonConfig3xx.version` defaults now read `DEFAULT_PY_VERSIONS`; they had drifted from it (e.g. 3.12.10 vs 3.12.12).
+- On 3.14+, `_sha1`, `_sha2`, `_sha3` and `_hmac` are static again, so `shared_mid` and `static_mid` leave `lib-dynload/` empty. They had been made shared because `MODULE__HMAC_LDFLAGS` repeats every HACL hash object (`_md5`, `_sha1`, `_sha2`, `_sha3`, `_blake2`); with all of them static, `libpython` links those objects twice and fails on duplicate symbols. When `_hmac` is static, Setup.local now empties `MODULE_*_LDFLAGS` for the other static HACL modules. This was chosen over linking the `LIBHACL_*_LIB_STATIC` archives because no rule builds those archives before `libpython`. Framework variants keep these modules shared, since the framework link omits `$(MODLIBS)`.
 
 ### Fixed
 
@@ -27,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `static_bootstrap` built but could not start ("can't decompress data; zlib not available"): it disabled `zlib`, which zipimport needs to read the deflated stdlib zip. `zlib` now stays built in.
 - `static_tiny` disabled `pyexpat` but kept `_elementtree`, which imports it at init.
 - `_decimal` linked Homebrew's `libmpdec.dylib` by absolute path, so builds were not relocatable, and static builds silently fell back to a shared `_decimal`. Since 3.13 configure prefers a system libmpdec, and the entry's explicit `-DCONFIG_64=1` suppressed `MODULE__DECIMAL_LDFLAGS`. Builds now pass `--without-system-libmpdec` and the entry carries no flags. The bundled copy is slated for removal in 3.16.
+- On Linux, `static_tiny`, `framework_max` and `framework_mid` raised `ValueError: list.remove(x)`: they moved `_scproxy`, which is enabled only on macOS and otherwise stays in `disabled`.
+- `--size-report` counted symlinked files at their targets' size, so `libpythonX.Y.so` and `bin/python3` were counted twice. On 3.15 `shared_mid` this inflated the total from 58.0 to 105.3 MiB.
 - Dependency analysis listed the config's core modules as potentially unused. They are built in and cannot be removed.
 
 ## [0.1.2]

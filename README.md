@@ -65,7 +65,7 @@ options:
   -p, --precompile      precompile stdlib to bytecode
   -r, --reset           reset build
   -v, --version VERSION
-                        python version (default: 3.14.9)
+                        python version (default: 3.14.11)
   -w, --write           write configuration
   -j, --jobs JOBS       # of build jobs (default: 4)
   -s, --json            serialize config to json file
@@ -94,7 +94,7 @@ options:
 
 | Option | Description |
 |--------|-------------|
-| `-v, --version VERSION` | Python version to build (default: 3.14.9) |
+| `-v, --version VERSION` | Python version to build (default: 3.14.11) |
 | `-c, --config NAME` | Build configuration (default: shared_mid) |
 | `-t, --type TYPE` | Build type: static, shared, or framework |
 | `-j, --jobs N` | Number of parallel build jobs (default: 4) |

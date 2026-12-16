@@ -104,13 +104,13 @@ PYTHON = sys.executable
 PLATFORM = platform.system()
 ARCH = platform.machine()
 PY_VER_MINOR = sys.version_info.minor
-DEFAULT_PY_VERSION = "3.14.9"
+DEFAULT_PY_VERSION = "3.14.11"
 DEFAULT_PY_VERSIONS = {
-    "3.15": "3.15.1",
-    "3.14": "3.14.9",
-    "3.13": "3.13.11",
-    "3.12": "3.12.12",
-    "3.11": "3.11.14",
+    "3.15": "3.15.3",
+    "3.14": "3.14.11",
+    "3.13": "3.13.18",
+    "3.12": "3.12.16",
+    "3.11": "3.11.18",
 }
 
 # ----------------------------------------------------------------------------
@@ -557,6 +557,10 @@ class Config:
     def patch(self) -> None:
         """patch cfg attribute"""
 
+    def defs(self) -> list[str]:
+        """make variable definitions to append to Setup.local after the variant is applied"""
+        return []
+
     def move_entries(self, src: str, dst: str, *names: str) -> None:
         """generic entry mover"""
         for name in names:
@@ -604,6 +608,7 @@ class Config:
 
         self.log.info("write method '%s' to %s", method, to)
         getattr(self, method)()
+        self.out.extend(self.defs())
         for i in self.cfg["core"]:
             ext = self.cfg["extensions"][i]
             line = [i] + ext
@@ -669,7 +674,7 @@ class PythonConfig(Config):
             "_elementtree",  # imports pyexpat at init
             "_json",
             "_lzma",
-            "_scproxy",
+            *(["_scproxy"] if PLATFORM == "Darwin" else []),
             "_sqlite3",
             "_ssl",
             "pyexpat",
@@ -752,7 +757,7 @@ class PythonConfig(Config):
             "_md5",
             "readline",
             "_sqlite3",
-            "_scproxy",
+            *(["_scproxy"] if PLATFORM == "Darwin" else []),
             "zlib",
             "binascii",
         )
@@ -766,7 +771,7 @@ class PythonConfig(Config):
 class PythonConfig311(PythonConfig):
     """configuration class to build python 3.11"""
 
-    version: str = "3.11.14"
+    version: str = DEFAULT_PY_VERSIONS["3.11"]
 
     def patch(self) -> None:
         """patch cfg attribute"""
@@ -779,7 +784,7 @@ class PythonConfig311(PythonConfig):
 class PythonConfig312(PythonConfig311):
     """configuration class to build python 3.12"""
 
-    version = "3.12.10"
+    version = DEFAULT_PY_VERSIONS["3.12"]
 
     def patch(self) -> None:
         """patch cfg attribute"""
@@ -830,7 +835,7 @@ class PythonConfig312(PythonConfig311):
 class PythonConfig313(PythonConfig312):
     """configuration class to build python 3.13"""
 
-    version = "3.13.9"
+    version = DEFAULT_PY_VERSIONS["3.13"]
 
     def patch(self) -> None:
         """patch cfg attribute"""
@@ -873,7 +878,7 @@ class PythonConfig313(PythonConfig312):
 class PythonConfig314(PythonConfig313):
     """configuration class to build python 3.14"""
 
-    version = "3.14.9"
+    version = DEFAULT_PY_VERSIONS["3.14"]
 
     def patch(self) -> None:
         """patch cfg attribute"""
@@ -918,22 +923,30 @@ class PythonConfig314(PythonConfig313):
         self.cfg["disabled"].append("_remote_debugging")
         self.cfg["disabled"].append("_zstd")
 
-        # Remove from 'static'
-        self.cfg["static"].remove("_sha1")
-        self.cfg["static"].remove("_sha2")
-        self.cfg["static"].remove("_sha3")
-        self.cfg["static"].remove("_hmac")
-
         # upstream Setup.bootstrap.in builds these into the core since 3.14
         for name in ["_datetime", "_opcode", "_sysconfig", "_types", "_typing"]:
             self.cfg["static"].remove(name)
             self.cfg["core"].append(name)
 
+    def defs(self) -> list[str]:
+        """drop static HACL hash objects that static _hmac already links"""
+        # MODULE__HMAC_LDFLAGS lists every HACL hash object; linking them again fails with duplicate symbols
+        if "_hmac" not in self.cfg["static"]:
+            return []
+        hashes = ["_md5", "_sha1", "_sha2", "_sha3", "_blake2"]
+        return [f"MODULE_{m.upper()}_LDFLAGS=" for m in hashes if m in self.cfg["static"]]
+
+    def framework_max(self) -> None:
+        """framework build variant max-size"""
+        super().framework_max()
+        # HACL link deps are in $(MODLIBS), which the framework dylib link omits
+        self.move_static_to_shared("_sha1", "_sha2", "_sha3", "_hmac")
+
 
 class PythonConfig315(PythonConfig314):
     """configuration class to build python 3.15"""
 
-    version = "3.15.1"
+    version = DEFAULT_PY_VERSIONS["3.15"]
 
     def patch(self) -> None:
         """patch cfg attribute"""
@@ -1831,6 +1844,7 @@ class PythonBuilder(Builder):
         is_package: bool = False,
         install_dir: Optional[Pathlike] = None,
         skip_ziplib: bool = False,
+        strip: Optional[bool] = None,
     ):
         super().__init__(version, project)
         self.config = config
@@ -1841,6 +1855,7 @@ class PythonBuilder(Builder):
         self.cfg_opts = cfg_opts or []
         self.jobs = jobs
         self.skip_ziplib = skip_ziplib
+        self.strip = is_package if strip is None else strip
         # configure() mutates these; copy so instances don't leak options into each other
         self.config_options = self.config_options.copy()
         self.remove_patterns = self.remove_patterns.copy()
@@ -1999,6 +2014,7 @@ class PythonBuilder(Builder):
                 size /= 1024
             return f"{size:,.1f} TB"
 
+        # symlinks (libpythonX.Y.so, bin/python3) are skipped so their targets count once
         def get_dir_size(path: Path) -> int:
             """Calculate total size of a directory"""
             total = 0
@@ -2006,7 +2022,7 @@ class PythonBuilder(Builder):
                 return path.stat().st_size
             if path.is_dir():
                 for item in path.rglob("*"):
-                    if item.is_file():
+                    if item.is_file() and not item.is_symlink():
                         total += item.stat().st_size
             return total
 
@@ -2015,7 +2031,7 @@ class PythonBuilder(Builder):
             sizes: dict[str, int] = {}
             if path.is_dir():
                 for item in path.iterdir():
-                    if item.is_file():
+                    if item.is_file() and not item.is_symlink():
                         sizes[item.name] = item.stat().st_size
             return sizes
 
@@ -2033,7 +2049,7 @@ class PythonBuilder(Builder):
             # Shared/static libraries at lib/ level
             lib_files_size = 0
             for item in lib_dir.iterdir():
-                if item.is_file():
+                if item.is_file() and not item.is_symlink():
                     lib_files_size += item.stat().st_size
             if lib_files_size > 0:
                 components["lib/*.{so,dylib,a} (libraries)"] = lib_files_size
@@ -2046,7 +2062,7 @@ class PythonBuilder(Builder):
             lib_dynload_dir = stdlib_dir / "lib-dynload"
 
             for item in stdlib_dir.rglob("*"):
-                if item.is_file():
+                if item.is_file() and not item.is_symlink():
                     # Skip lib-dynload, we count it separately
                     try:
                         item.relative_to(lib_dynload_dir)
@@ -2119,7 +2135,7 @@ class PythonBuilder(Builder):
         print("\n[Largest Files]")
         all_files: list[tuple[Path, int]] = []
         for item in self.prefix.rglob("*"):
-            if item.is_file():
+            if item.is_file() and not item.is_symlink():
                 all_files.append((item, item.stat().st_size))
 
         all_files.sort(key=lambda x: x[1], reverse=True)
@@ -3727,6 +3743,26 @@ class PythonBuilder(Builder):
 
         return True
 
+    def strip_binaries(self) -> None:
+        """strip symbols from binaries under prefix; archives keep symbols for linking"""
+        magics = (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+        archives: list[str] = []
+        binaries: list[str] = []
+        for f in self.prefix.rglob("*"):
+            if f.is_symlink() or not f.is_file():
+                continue
+            if f.suffix == ".a":
+                archives.append(str(f))
+            else:
+                with f.open("rb") as fh:
+                    if fh.read(4) in magics:
+                        binaries.append(str(f))
+        if archives:
+            self.cmd(["strip", "-S", *archives])
+        if binaries:
+            flag = "-x" if PLATFORM == "Darwin" else "--strip-unneeded"
+            self.cmd(["strip", flag, *binaries])
+
     def post_process(self) -> None:
         """override by subclass if needed"""
         if self.build_type in ["shared", "framework"]:
@@ -3746,7 +3782,7 @@ class PythonBuilder(Builder):
         import hashlib
 
         # Include version, build type, and config in cache key
-        key_data = f"{self.version}:{self.build_type}:{self.config}"
+        key_data = f"{self.version}:{self.build_type}:{self.config}:{self.strip}"
         return hashlib.md5(key_data.encode()).hexdigest()[:8]
 
     @property
@@ -3825,6 +3861,8 @@ class PythonBuilder(Builder):
             self.ziplib()
         if self.pkgs and not getattr(self, "_skip_pkg_install", False):
             self.install_pkgs()
+        if self.strip:
+            self.strip_binaries()
         self.post_process()
         self._write_cache_stamp()
 
@@ -4133,6 +4171,8 @@ def main() -> None:
     opt("--ziplib", action="store_true",
         help="compress stdlib of existing build (after --apply-reductions)")
     opt("--install-dir", help="custom installation directory (overrides --package)", type=str, metavar="DIR")
+    opt("--strip", action=argparse.BooleanOptionalAction, default=None,
+        help="strip binaries (default: only for packaged builds)")
     # fmt: on
 
     args = parser.parse_args()
@@ -4183,6 +4223,7 @@ def main() -> None:
             is_package=is_package,
             install_dir=args.install_dir,
             skip_ziplib=args.skip_ziplib,
+            strip=args.strip,
         )
         if args.dry_run:
             builder.dry_run()
@@ -4230,6 +4271,7 @@ def main() -> None:
         is_package=args.package,
         install_dir=args.install_dir,
         skip_ziplib=args.skip_ziplib,
+        strip=args.strip,
     )
 
     # Handle --ziplib: compress stdlib of existing build

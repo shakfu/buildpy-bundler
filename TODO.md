@@ -24,10 +24,11 @@ Future feature ideas for buildpy-bundler.
 
 ### Linux
 
-- [ ] **`static_tiny` raises `ValueError` on Linux**
-  - It disables `_scproxy`, which is only in `static` on macOS
-  - Framework variants raise the same error; they should fail with a clear message instead
-  - No Linux build of any 3.15 variant has been run
+- [ ] **Link system libraries statically**
+  - `libpython3.15.so` (`shared_mid`) still loads the host's `libsqlite3`, `libz`, `libreadline`, `libtinfo` and `libuuid`
+  - Only OpenSSL, bzip2 and xz are built and linked statically
+  - Add builders like `OpensslBuilder` for sqlite and zlib; for readline/tinfo and uuid, decide between bundling and disabling (`readline` is interactive-only)
+  - Measurements: `docs/dev/261216-report.md`
 
 ### Build Reliability
 
@@ -75,9 +76,6 @@ Future feature ideas for buildpy-bundler.
 ## Low
 
 ### Maintenance
-
-- [ ] **Bump patch versions in `DEFAULT_PY_VERSIONS`**
-  - Lists 3.13.11, 3.12.12, 3.11.14; python.org has 3.13.16, 3.12.15, 3.11.15
 
 - [ ] **README: framework builds**
   - "Framework Builds (macOS only)" still says "Not yet implemented"; `framework_mid` and `framework_max` now build and relocate on 3.15.1

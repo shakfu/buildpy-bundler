@@ -299,3 +299,87 @@ def test_check_relocatable_on_real_binaries(tmp_path):
     subprocess.check_call(["cc", str(src), "-Wl,-rpath,/opt/nowhere", "-o", str(bindir / "abs_rpath")])
     assert builder._non_relocatable_refs(bindir / "abs_rpath") == ["rpath /opt/nowhere"]
     assert not builder.check_relocatable()
+
+
+HACL_HASHES = ["_md5", "_sha1", "_sha2", "_sha3", "_blake2"]
+
+
+@pytest.mark.parametrize("variant", ["static_mid", "shared_mid"])
+@pytest.mark.parametrize("ver", ["3.14", "3.15"])
+def test_hacl_modules_static_without_duplicate_objects(ver, variant, tmp_path):
+    # MODULE__HMAC_LDFLAGS lists every HACL hash object; the other static hashes must not repeat them
+    config = PythonBuilder(version=f"{ver}.0", config=variant).get_config()
+    out = tmp_path / "Setup.local"
+    config.write(variant, out)
+    assert {"_hmac", *HACL_HASHES} <= set(config.cfg["static"])
+    lines = out.read_text().splitlines()
+    for name in HACL_HASHES:
+        assert f"MODULE_{name.upper()}_LDFLAGS=" in lines
+    assert not any(line.startswith("MODULE__HMAC_LDFLAGS") for line in lines)
+
+
+@pytest.mark.parametrize("ver", ["3.14", "3.15"])
+def test_hacl_defs_only_cover_static_hashes(ver):
+    config = PythonBuilder(version=f"{ver}.0", config="shared_mid").get_config()
+    config.shared_mid()
+    config.move_static_to_shared("_sha3")
+    defs = config.defs()
+    assert "MODULE__SHA3_LDFLAGS=" not in defs
+    assert "MODULE__SHA2_LDFLAGS=" in defs
+
+
+@pytest.mark.parametrize("ver", ["3.14", "3.15"])
+def test_hacl_defs_empty_when_hmac_not_static(ver):
+    config = PythonBuilder(version=f"{ver}.0", config="shared_vanilla").get_config()
+    config.shared_vanilla()
+    assert config.defs() == []
+
+
+@pytest.mark.parametrize("variant", ["framework_max", "framework_mid"])
+@pytest.mark.parametrize("ver", ["3.14", "3.15"])
+def test_framework_hacl_modules_shared(ver, variant):
+    config = PythonBuilder(version=f"{ver}.0", config=variant).get_config()
+    getattr(config, variant)()
+    assert not {"_hmac", *HACL_HASHES} & set(config.cfg["static"])
+    assert config.defs() == []
+
+
+@pytest.mark.parametrize("ver", ["3.11", "3.12", "3.13", "3.14", "3.15"])
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_variants_apply_on_every_platform(ver, variant, tmp_path):
+    # _scproxy is enabled only on Darwin; variants must not assume it moved out of 'disabled'
+    config = PythonBuilder(version=f"{ver}.0", config=variant).get_config()
+    config.write(variant, tmp_path / "Setup.local")
+
+
+@pytest.mark.parametrize(
+    ("is_package", "strip", "expected"),
+    [(True, None, True), (False, None, False), (True, False, False), (False, True, True)],
+)
+def test_strip_defaults_to_packaged(is_package, strip, expected):
+    builder = PythonBuilder(version="3.15.1", is_package=is_package, strip=strip)
+    assert builder.strip is expected
+
+
+def test_strip_changes_cache_key():
+    stripped = PythonBuilder(version="3.15.1", strip=True)
+    unstripped = PythonBuilder(version="3.15.1", strip=False)
+    assert stripped._get_build_cache_key() != unstripped._get_build_cache_key()
+
+
+def test_strip_binaries_selects_files(tmp_path):
+    builder = PythonBuilder(version="3.15.1", install_dir=tmp_path, strip=True)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "bin" / "python3.15").write_bytes(b"\x7fELF" + b"\0" * 12)
+    (tmp_path / "bin" / "python3").symlink_to("python3.15")
+    (tmp_path / "bin" / "pip3").write_text("#!/bin/sh\n")
+    (tmp_path / "lib" / "libpython3.15.a").write_bytes(b"!<arch>\n")
+    (tmp_path / "lib" / "libpython3.15.dylib").write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 12)
+    with patch.object(builder, "cmd") as cmd:
+        builder.strip_binaries()
+    calls = [c.args[0] for c in cmd.call_args_list]
+    assert calls[0] == ["strip", "-S", str(tmp_path / "lib" / "libpython3.15.a")]
+    assert sorted(calls[1][2:]) == sorted(
+        [str(tmp_path / "bin" / "python3.15"), str(tmp_path / "lib" / "libpython3.15.dylib")]
+    )
