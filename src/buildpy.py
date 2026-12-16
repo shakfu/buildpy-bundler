@@ -636,6 +636,7 @@ class PythonConfig(Config):
     """Base configuration class for all Python versions"""
 
     version: str
+    configure_vars: tuple[str, ...] = ()  # VAR=VALUE overrides passed to ./configure
 
     def __init__(
         self,
@@ -814,6 +815,10 @@ class PythonConfig311(PythonConfig):
         """patch cfg attribute"""
         if PLATFORM == "Darwin":
             self.enable_static("_scproxy")
+            # macOS 27 SDKs declare dup3/pipe2; configure enables them and os.pipe() calls NULL on older macOS.
+            # pkg-config finds no .pc files, as on a stock Mac, so _blake2 uses its vendored copy, not
+            # Homebrew's libb2.dylib. PKG_CONFIG=false does not work: configure then searches PATH again
+            self.configure_vars = ("ac_cv_func_dup3=no", "ac_cv_func_pipe2=no", "PKG_CONFIG_LIBDIR=/var/empty")
         elif PLATFORM == "Linux":
             self.enable_static("ossaudiodev")
 
@@ -878,6 +883,8 @@ class PythonConfig313(PythonConfig312):
         """patch cfg attribute"""
 
         super().patch()
+        if PLATFORM == "Darwin":
+            self.configure_vars = ("PKG_CONFIG_LIBDIR=/var/empty",)  # 3.13 handles dup3/pipe2 on macOS itself
 
         self.cfg["extensions"].update(
             {
@@ -921,6 +928,7 @@ class PythonConfig314(PythonConfig313):
         """patch cfg attribute"""
 
         super().patch()
+        self.configure_vars = ()  # 3.14 dropped libb2; _blake2 always uses HACL*
 
         # Add new modules in 3.14
         self.cfg["extensions"].update(
@@ -1505,6 +1513,7 @@ class AbstractBuilder(ShellCmd):
     repo_url: str
     download_archive_template: str
     download_url_template: str
+    checksums: dict[str, str] = {}  # version -> sha256 of the download archive, from the publisher
     lib_products: list[str]
     depends_on: list[type["Builder"]]
 
@@ -1570,15 +1579,12 @@ class AbstractBuilder(ShellCmd):
             archive=self.download_archive, ver=self.version
         )
 
-    @property
-    def downloaded_archive(self) -> Path:
-        """return path to downloaded archive"""
-        return self.project.downloads / self.download_archive
-
-    @property
-    def archive_is_downloaded(self) -> bool:
-        """return true if archive is downloaded"""
-        return self.downloaded_archive.exists()
+    def fetch(self) -> Path:
+        """download the archive, or reuse the cached one, after checking its pinned sha256"""
+        checksum = self.checksums.get(self.version)
+        if checksum is None:
+            self.log.warning("no pinned sha256 for %s: download is not verified", self.download_archive)
+        return Path(self.download(self.download_url, tofolder=self.project.downloads, checksum=checksum))
 
     @property
     def repo_branch(self) -> str:
@@ -1661,9 +1667,20 @@ class AbstractBuilder(ShellCmd):
         """builder prefix path"""
         return self.project.install / self.name.lower()
 
+    @property
+    def version_stamp(self) -> Path:
+        """file recording which version is installed at prefix"""
+        return self.prefix / ".buildpy-version"
+
     def lib_products_exist(self) -> bool:
-        """check if all built lib_products already exist"""
-        return all((self.prefix / "lib" / lib).exists() for lib in self.lib_products)
+        """check if all lib_products exist and were built from this version"""
+        # the prefix is unversioned, so libs left by an older release would otherwise pass
+        stamp = self.version_stamp
+        return (
+            all((self.prefix / "lib" / lib).exists() for lib in self.lib_products)
+            and stamp.exists()
+            and stamp.read_text() == self.version
+        )
 
     def pre_process(self) -> None:
         """override by subclass if needed"""
@@ -1693,6 +1710,7 @@ class AbstractBuilder(ShellCmd):
         self.configure()
         self.build()
         self.install()
+        self.version_stamp.write_text(self.version)
         self.clean()
         self.post_process()
 
@@ -1703,12 +1721,11 @@ class Builder(AbstractBuilder):
     def setup(self) -> None:
         """setup build environment"""
         self.project.setup()
-        if not self.archive_is_downloaded:
-            archive = self.download(self.download_url, tofolder=self.project.downloads)
-            self.log.info("downloaded %s", archive)
-        else:
-            archive = self.downloaded_archive
+        archive = self.fetch()
         if not self.lib_products_exist():
+            # make install does not remove an older release's files
+            if self.prefix.exists():
+                self.remove(self.prefix)
             if self.src_dir.exists():
                 self.remove(self.src_dir)
             self.extract(archive, tofolder=self.project.src)
@@ -1720,10 +1737,11 @@ class OpensslBuilder(Builder):
     """ssl builder class"""
 
     name = "openssl"
-    version = "1.1.1w"
+    version = "3.5.10"
     repo_url = "https://github.com/openssl/openssl.git"
     download_archive_template = "openssl-{ver}.tar.gz"
-    download_url_template = "https://www.openssl.org/source/old/1.1.1/{archive}"
+    download_url_template = "https://github.com/openssl/openssl/releases/download/openssl-{ver}/{archive}"
+    checksums = {"3.5.10": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"}
     depends_on = []
     lib_products = ["libssl.a", "libcrypto.a"]
 
@@ -1731,10 +1749,17 @@ class OpensslBuilder(Builder):
         """main build method"""
         if not self.lib_products_exist():
             self.log.info("Configuring %s...", self.name)
+            # no-module builds providers and engines into libcrypto, so nothing loads from an absolute path;
+            # --libdir=lib, since 64-bit Linux otherwise installs to lib64;
+            # --openssldir=/etc/ssl uses the OS trust store (cert.pem, certs/) instead of one under the build dir
             self.cmd(
-                f"./config no-shared no-tests --prefix={self.prefix}", cwd=self.src_dir
+                "./config no-shared no-module no-tests --libdir=lib --openssldir=/etc/ssl"
+                f" --prefix={self.prefix}",
+                cwd=self.src_dir,
             )
             self.log.info("Building %s...", self.name)
+            # parallel install_sw races: its install targets each rebuild the same objects
+            self.cmd(f"make -j{os.cpu_count() or 1}", cwd=self.src_dir)
             self.cmd("make install_sw", cwd=self.src_dir)
             self.log.info("%s build complete", self.name)
 
@@ -1747,6 +1772,7 @@ class Bzip2Builder(Builder):
     repo_url = "https://github.com/libarchive/bzip2.git"
     download_archive_template = "bzip2-{ver}.tar.gz"
     download_url_template = "https://sourceware.org/pub/bzip2/{archive}"
+    checksums = {"1.0.8": "ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269"}
     depends_on: list[type["Builder"]] = []
     lib_products = ["libbz2.a"]
 
@@ -1770,6 +1796,7 @@ class XzBuilder(Builder):
     download_url_template = (
         "https://github.com/tukaani-project/xz/releases/download/v{ver}/xz-{ver}.tar.gz"
     )
+    checksums = {"5.8.2": "ce09c50a5962786b83e5da389c90dd2c15ecd0980a258dd01f70f9e7ce58a8f1"}
     depends_on: list[type["Builder"]] = []
     lib_products = ["liblzma.a"]
 
@@ -1807,6 +1834,14 @@ class PythonBuilder(Builder):
     repo_url = "https://github.com/python/cpython.git"
     download_archive_template = "Python-{ver}.tar.xz"
     download_url_template = "https://www.python.org/ftp/python/{ver}/{archive}"
+    # from python.org's release API; other versions download unverified, with a warning
+    checksums = {
+        "3.11.18": "9120e0a653868f6e3698d36cdd99e5a58903ec9469e448f21d98f7b16d8fa290",
+        "3.12.16": "b5796915dc45ff745cfb4e990a7e7c93d6f546328a102ce31448d69ebc37575c",
+        "3.13.18": "abb0102e6d4ae027509bcb82327d9dd85515b44a3ba8ad538cfc5e9847029f68",
+        "3.14.11": "700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335",
+        "3.15.3": "56662f9aa410e0477977b21dcda5f81884e5e0083c915e7259d2f4ccde4fb1a8",
+    }
 
     config_options: list[str] = [
         # "--disable-ipv6",
@@ -1951,7 +1986,7 @@ class PythonBuilder(Builder):
         config.apply(self.config)
 
         # Build configure options that would be used
-        config_options = self.config_options.copy()
+        config_options = self.config_options + list(config.configure_vars)
         if self.build_type == "static":
             config_options.append("--disable-shared")
         elif self.build_type == "shared":
@@ -3467,11 +3502,7 @@ class PythonBuilder(Builder):
     def setup(self) -> None:
         """setup build environment"""
         self.project.setup()
-        if not self.archive_is_downloaded:
-            archive = self.download(self.download_url, tofolder=self.project.downloads)
-            self.log.info("downloaded %s", archive)
-        else:
-            archive = self.downloaded_archive
+        archive = self.fetch()
         if self.src_dir.exists():
             self.remove(self.src_dir)
         self.extract(archive, tofolder=self.project.src)
@@ -3517,7 +3548,7 @@ class PythonBuilder(Builder):
             pyexpat.insert(0, "expat/xcs.c")
 
         config.write(self.config, to=self.src_dir / "Modules" / "Setup.local")
-        config_opts = " ".join(self.config_options)
+        config_opts = " ".join(self.config_options + list(config.configure_vars))
         self.cmd(f"./configure --prefix={prefix} {config_opts}", cwd=self.src_dir)
 
     def build(self) -> None:
@@ -3943,6 +3974,7 @@ class WindowsEmbeddablePythonBuilder(Builder):
 
     download_archive_template = "python-{ver}-embed-amd64.zip"
     download_url_template = "https://www.python.org/ftp/python/{ver}/{archive}"
+    checksums = {"3.14.11": "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"}
     depends_on: list[type["Builder"]] = []
     lib_products: list[str] = []
 
@@ -3957,7 +3989,7 @@ class WindowsEmbeddablePythonBuilder(Builder):
             self.remove(self.project.support)
         self.project.setup()
         self.makedirs(self.project.support)
-        archive = self.download(self.download_url, tofolder=self.project.downloads)
+        archive = self.fetch()
         self.extract(archive, tofolder=self.install_dir)
 
 
@@ -4102,11 +4134,7 @@ class WindowsPythonBuilder(PythonBuilder):
     def setup(self) -> None:
         """setup build environment"""
         self.project.setup()
-        if not self.archive_is_downloaded:
-            archive = self.download(self.download_url, tofolder=self.project.downloads)
-            self.log.info("downloaded %s", archive)
-        else:
-            archive = self.downloaded_archive
+        archive = self.fetch()
         if self.src_dir.exists():
             self.remove(self.src_dir)
         self.extract(archive, tofolder=self.project.src)

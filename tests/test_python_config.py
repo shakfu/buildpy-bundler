@@ -459,3 +459,16 @@ def test_strip_binaries_selects_files(tmp_path):
     assert sorted(calls[1][2:]) == sorted(
         [str(tmp_path / "bin" / "python3.15"), str(tmp_path / "lib" / "libpython3.15.dylib")]
     )
+
+
+@pytest.mark.parametrize("ver", DEFAULT_PY_VERSIONS)
+@pytest.mark.parametrize("platform", ["Darwin", "Linux"])
+def test_configure_vars_only_where_configure_misdetects(ver, platform):
+    """3.11/3.12 enable macOS 27 dup3/pipe2 unchecked; 3.11-3.13 link libb2 found by pkg-config"""
+    config = make_config(ver, "shared_mid", platform)
+    expected = set()
+    if platform == "Darwin" and ver in ("3.11", "3.12"):
+        expected |= {"ac_cv_func_dup3=no", "ac_cv_func_pipe2=no"}
+    if platform == "Darwin" and ver in ("3.11", "3.12", "3.13"):
+        expected.add("PKG_CONFIG_LIBDIR=/var/empty")
+    assert set(config.configure_vars) == expected
